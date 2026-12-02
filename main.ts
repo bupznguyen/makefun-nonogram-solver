@@ -1,26 +1,31 @@
 // Nonogram solver for make.fun's "Build the best nonogram solver" bounty.
 //
-// Hybrid of the two engines that testing on the kit's practice set and on
-// fresh sets from the kit's own generator showed to be complementary:
+// Three engines, chosen per instance by size and by what the cheaper ones
+// leave unsolved:
 //
 //  1. Exact: line solving by an O(blocks x length) prefix/suffix DP,
 //     iterated to a fixed point, then probing (every unknown cell tried
-//     both ways with propagation; contradictions and agreements are
-//     merged), then depth-first search over what probing leaves open.
-//     This finishes the small and mid tiers outright.
-//  2. Annealing for the large dense tiers, where propagation alone fixes
-//     almost nothing and exact search drowns: heat-bath sampling over
-//     whole-line placements, each sampled from its exact conditional
-//     distribution given the other lines (weights are exact per-cell
-//     perpendicular distance deltas), with a deterministic seeded PRNG,
-//     a cool-down plus one reheat phase, and a greedy descent polish.
-//     A grid is only ever accepted after an independent check of every
-//     row and column clue.
+//     both ways with propagation; contradictions and agreements merged),
+//     then depth-first search over what probing leaves open. This
+//     finishes the small and mid tiers outright.
+//  2. Belief propagation for the large dense tiers, where propagation
+//     alone fixes almost nothing and exact search drowns: loopy BP over
+//     the line constraints, each line's posterior marginals computed by
+//     an exact weighted forward/backward pass over its block automaton.
+//     The argmax grid is then polished by coordinate descent over whole
+//     line placements, biased toward the BP beliefs.
+//  3. An exact completion search over row placements: rows are chosen
+//     top to bottom (bad rows may move within a Hamming budget of the
+//     polished grid, BP-uncertain rows within a smaller one, the rest
+//     stay fixed) while every column's automaton state set is tracked
+//     exactly, so a branch dies the moment some column can no longer be
+//     completed. A grid is only ever accepted after an independent check
+//     of every row and column clue.
 //
 // Every budget below is a deterministic work count (line deductions,
-// search nodes, annealing sweeps), never a wall-clock reading, and the
-// PRNG is seeded from the puzzle itself, so two runs of this program on
-// the same input write byte-identical output.
+// search nodes, BP iterations, completion nodes), never a wall-clock
+// reading, and BP is run for a fixed number of iterations, so two runs
+// of this program on the same input write byte-identical output.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -519,6 +524,13 @@ class Descent {
         if (cur === FILLED) { wF[p] = 0; wE[p] = Math.min(be - 1, bf + 1) - dCur; }
         else { wE[p] = 0; wF[p] = Math.min(bf - 1, be + 1) - dCur; }
       }
+      if (this.bias) {
+        for (let p = 0; p < PL; p++) {
+          const bv = this.bias[r * LL + p];
+          if (bv === FILLED) wE[p] += this.biasL;
+          else if (bv === EMPTY) wF[p] += this.biasL;
+        }
+      }
       const w = this.bestPlacement(r, wF, wE, cells);
       if (w === null) { this.extendFwd(r); continue; }
       let differs = false;
@@ -603,215 +615,14 @@ class Descent {
     return d;
   }
 }
-const INF_G = 1e9;
-function mulberry32(a) {
-  return function () {
-    a |= 0; a = (a + 0x6D2B79F5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-class Annealer extends Descent {
-  // Sample a placement of line r with weights wF/wE at temperature T.
-  samplePlacement(r, wF, wE, T, rng, outCells) {
-    const { LL } = this;
-    const m = this.lm[r], S = m.S;
-    const dp = this.dpT, par = this.parT;
-    // per-cell shifted weights (shift by min of the two: distribution invariant)
-    for (let i = 0; i < (LL + 1) * S; i++) dp[i] = 0;
-    dp[0] = 1;
-    const shift = new Float64Array(LL);
-    for (let i = 0; i < LL; i++) shift[i] = Math.min(wF[i], wE[i]);
-    for (let i = 0; i < LL; i++) {
-      const ib = i * S, nb = (i + 1) * S;
-      const lk = this.locked[r * LL + i];
-      const eF = Math.exp(-(wF[i] - shift[i]) / T);
-      const eE = Math.exp(-(wE[i] - shift[i]) / T);
-      let mx = 0;
-      for (let s = 0; s < S; s++) {
-        const base = dp[ib + s];
-        if (base === 0) continue;
-        const f = m.fN[s], e = m.eN[s];
-        if (f >= 0 && lk !== EMPTY) { dp[nb + f] += base * eF; if (dp[nb + f] > mx) mx = dp[nb + f]; }
-        if (e >= 0 && lk !== FILLED) { dp[nb + e] += base * eE; if (dp[nb + e] > mx) mx = dp[nb + e]; }
-      }
-      if (mx > 0) for (let s = 0; s < S; s++) dp[nb + s] /= mx;
-    }
-    // choose end state
-    let tot = 0;
-    for (let s = 0; s < S; s++) if (m.accept[s]) tot += dp[LL * S + s];
-    let x = rng() * tot, s = -1;
-    for (let q = 0; q < S; q++) {
-      if (!m.accept[q]) continue;
-      x -= dp[LL * S + q];
-      if (x <= 0) { s = q; break; }
-    }
-    if (s < 0) { // numerical fallback: argmax accept state
-      let bw = -1;
-      for (let q = 0; q < S; q++) if (m.accept[q] && dp[LL * S + q] > bw) { bw = dp[LL * S + q]; s = q; }
-    }
-    // backward sampling
-    for (let i = LL; i >= 1; i--) {
-      const ib = (i - 1) * S;
-      const lk = this.locked[r * LL + i - 1];
-      const eF = Math.exp(-(wF[i - 1] - shift[i - 1]) / T);
-      const eE = Math.exp(-(wE[i - 1] - shift[i - 1]) / T);
-      let sum = 0;
-      for (let ps = 0; ps < S; ps++) {
-        const base = dp[ib + ps];
-        if (base === 0) continue;
-        if (m.fN[ps] === s && lk !== EMPTY) sum += base * eF;
-        if (m.eN[ps] === s && lk !== FILLED) sum += base * eE;
-      }
-      let y = rng() * sum, chosen = -1, chosenV = EMPTY;
-      for (let ps = 0; ps < S; ps++) {
-        const base = dp[ib + ps];
-        if (base === 0) continue;
-        if (m.fN[ps] === s && lk !== EMPTY) { y -= base * eF; if (y <= 0) { chosen = ps; chosenV = FILLED; break; } }
-        if (m.eN[ps] === s && lk !== FILLED) { y -= base * eE; if (y <= 0) { chosen = ps; chosenV = EMPTY; break; } }
-      }
-      if (chosen < 0) { // fallback: any predecessor
-        for (let ps = 0; ps < S; ps++) {
-          if (m.fN[ps] === s && lk !== EMPTY) { chosen = ps; chosenV = FILLED; break; }
-          if (m.eN[ps] === s && lk !== FILLED) { chosen = ps; chosenV = EMPTY; break; }
-        }
-      }
-      outCells[i - 1] = chosenV;
-      s = chosen;
-    }
-  }
-  // weights for line r (exact perp-dist deltas), same as Descent.sweep
-  weightsFor(r, wF, wE) {
-    const { NL, LL, PL, maxS } = this;
-    for (let p = 0; p < PL; p++) {
-      const cur = this.grid[r * LL + p];
-      const dCur = this.perpDist[p];
-      const m = this.pm[p], S = m.S;
-      const fb = p * (NL + 1) * maxS;
-      const F = this.fwd, B = this.bwd;
-      const ib = fb + r * S, nb = fb + (r + 1) * S;
-      let bf = Infinity, be = Infinity;
-      for (let s = 0; s < S; s++) {
-        const base = F[ib + s];
-        if (base >= INF_G) continue;
-        const f = m.fN[s], e = m.eN[s];
-        if (f >= 0) { const w = base + (cur === FILLED ? 0 : 1) + B[nb + f]; if (w < bf) bf = w; }
-        if (e >= 0) { const w = base + (cur === EMPTY ? 0 : 1) + B[nb + e]; if (w < be) be = w; }
-      }
-      if (cur === FILLED) { wF[p] = 0; wE[p] = Math.min(be - 1, bf + 1) - dCur; }
-      else { wE[p] = 0; wF[p] = Math.min(bf - 1, be + 1) - dCur; }
-    }
-  }
-  annealSweep(T, rng) {
-    const { NL, LL, PL } = this;
-    const wF = new Float64Array(LL), wE = new Float64Array(LL);
-    const cells = new Int8Array(LL);
-    for (let r = 0; r < NL; r++) {
-      this.weightsFor(r, wF, wE);
-      this.samplePlacement(r, wF, wE, T, rng, cells);
-      let delta = -this.lineDist[r];
-      for (let p = 0; p < PL; p++) {
-        const nv = cells[p];
-        delta += nv === FILLED ? wF[p] : wE[p];
-        this.perpDist[p] += nv === FILLED ? wF[p] : wE[p];
-        this.grid[r * LL + p] = nv;
-      }
-      this.total += delta;
-      this.lineDist[r] = 0;
-      this.extendFwd(r);
-    }
-  }
-}
-// ---------------------------------------------------------------------------
-// Annealing phase: heat-bath sweeps over line placements (see header).
-// `locked` holds the cells propagation has already proven (0 = free).
-// Returns { grid, total } with the best grid seen, in the original
-// orientation; total is the summed line-distance of that grid (0 = solved).
-// ---------------------------------------------------------------------------
-function annealSolve(W, H, rowClues, colClues, locked, sweepBudget, seedSalt) {
-  let solver = new Annealer(H, W, rowClues, colClues, locked);
-  solver.lineCluesRef = rowClues;
-  solver.perpCluesRef = colClues;
-  // Greedy seed: place each row to best cover the columns still in deficit.
-  {
-    const need = new Float64Array(W);
-    for (let c = 0; c < W; c++) {
-      need[c] = colClues[c].reduce((a, b) => a + b, 0);
-      for (let r = 0; r < H; r++) if (locked[r * W + c] === FILLED) need[c]--;
-    }
-    const cells = new Int8Array(W);
-    const wF = new Float64Array(W);
-    const wE = new Float64Array(W);
-    for (let r = 0; r < H; r++) {
-      for (let c = 0; c < W; c++) { wF[c] = -need[c]; wE[c] = 0; }
-      if (solver.bestPlacement(r, wF, wE, cells) === null) return null;
-      for (let c = 0; c < W; c++) {
-        solver.grid[r * W + c] = cells[c];
-        if (cells[c] === FILLED) need[c]--;
-      }
-    }
-  }
-  solver.buildTables();
-  let clueSum = 0;
-  for (const cl of rowClues) for (const b of cl) clueSum += b;
-  const seed = ((W * 1000003) ^ (H * 9176) ^ clueSum ^ (seedSalt * 2654435761)) >>> 0;
-  const rng = mulberry32(seed);
-  let bestTotal = solver.total;
-  let bestGrid = Int8Array.from(solver.grid);
-  let transposed = false;
-  const snap = () => {
-    if (!transposed) { bestGrid = Int8Array.from(solver.grid); return; }
-    const g = new Int8Array(W * H);
-    for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) g[r * W + c] = solver.grid[c * H + r];
-    bestGrid = g;
-  };
-  const flip = () => {
-    const l2 = new Int8Array(W * H);
-    for (let r = 0; r < solver.NL; r++) for (let c = 0; c < solver.LL; c++) l2[c * solver.NL + r] = solver.locked[r * solver.LL + c];
-    const t = new Annealer(solver.LL, solver.NL, solver.perpCluesRef, solver.lineCluesRef, l2, solver.pool);
-    t.lineCluesRef = solver.perpCluesRef;
-    t.perpCluesRef = solver.lineCluesRef;
-    for (let r = 0; r < solver.NL; r++) for (let c = 0; c < solver.LL; c++) t.grid[c * solver.NL + r] = solver.grid[r * solver.LL + c];
-    t.buildTables();
-    solver = t;
-    transposed = !transposed;
-  };
-  const B = sweepBudget;
-  const B1 = Math.ceil(B * 0.55);
-  let sw = 0;
-  while (sw < B && bestTotal > 0) {
-    let T;
-    if (sw < B1) {
-      T = 3.0 * Math.pow(0.3 / 3.0, B1 === 0 ? 1 : sw / B1);
-    } else {
-      const s2 = sw - B1;
-      const span = Math.max(1, B - B1);
-      const ramp = span * 0.15;
-      T = s2 < ramp
-        ? 0.3 + (1.25 - 0.3) * (s2 / ramp)
-        : 1.25 * Math.pow(0.08 / 1.25, (s2 - ramp) / (span - ramp));
-    }
-    solver.annealSweep(T, rng);
-    sw++;
-    if (solver.total < bestTotal) {
-      bestTotal = solver.total;
-      snap();
-      if (bestTotal === 0) break;
-    }
-    if (sw % 2 === 0 && sw < B) flip();
-  }
-  return { grid: bestGrid, total: bestTotal };
-}
-
 // Greedy descent polish from a complete grid: exact best placements only.
 // Returns { grid, total } with the best grid seen (original orientation).
-function polish(W, H, rowClues, colClues, locked, grid0, maxRounds) {
+function polish(W, H, rowClues, colClues, locked, grid0, maxRounds, biasGrid, biasL) {
   let solver = new Descent(H, W, rowClues, colClues, locked);
   solver.lineCluesRef = rowClues;
   solver.perpCluesRef = colClues;
   solver.grid.set(grid0);
+  if (biasGrid) { solver.bias = Int8Array.from(biasGrid); solver.biasL = biasL; }
   solver.buildTables();
   let best = solver.total;
   let bestGrid = Int8Array.from(solver.grid);
@@ -826,6 +637,12 @@ function polish(W, H, rowClues, colClues, locked, grid0, maxRounds) {
     const t = solver.transpose();
     t.lineCluesRef = solver.perpCluesRef;
     t.perpCluesRef = solver.lineCluesRef;
+    if (solver.bias) {
+      const b2 = new Int8Array(W * H);
+      for (let r = 0; r < solver.NL; r++) for (let c = 0; c < solver.LL; c++) b2[c * solver.NL + r] = solver.bias[r * solver.LL + c];
+      t.bias = b2;
+      t.biasL = solver.biasL;
+    }
     t.buildTables();
     solver = t;
     transposed = !transposed;
@@ -843,12 +660,330 @@ function polish(W, H, rowClues, colClues, locked, grid0, maxRounds) {
   return { grid: bestGrid, total: best };
 }
 
+
+// ---------------------------------------------------------------------------
+// Belief propagation over the line constraints. For one line, the exact
+// posterior marginal of every cell over all placements of its clue, with
+// per-cell log-odds weights, by a log-space forward/backward pass over the
+// block automaton. Locked cells forbid the other value outright.
+// ---------------------------------------------------------------------------
+const NEG = -1e100;
+function logaddexp(a, b) { if (a < b) { const t = a; a = b; b = t; } return a + Math.log1p(Math.exp(b - a)); }
+function lineMarginals(clue, lo, lockedLine, n) {
+  const m = buildMachine(clue);
+  const S = m.S;
+  const F = new Float64Array((n + 1) * S).fill(NEG);
+  const B = new Float64Array((n + 1) * S).fill(NEG);
+  F[0] = 0;
+  for (let i = 0; i < n; i++) {
+    const lk = lockedLine[i];
+    const wf = lk === EMPTY ? NEG : lo[i];
+    const we = lk === FILLED ? NEG : 0;
+    for (let s = 0; s < S; s++) {
+      const base = F[i * S + s];
+      if (base === NEG) continue;
+      const f = m.fN[s], e = m.eN[s];
+      if (f >= 0 && wf !== NEG) F[(i + 1) * S + f] = logaddexp(F[(i + 1) * S + f], base + wf);
+      if (e >= 0 && we !== NEG) F[(i + 1) * S + e] = logaddexp(F[(i + 1) * S + e], base + we);
+    }
+  }
+  let logZ = NEG;
+  for (let s = 0; s < S; s++) if (m.accept[s]) logZ = logaddexp(logZ, F[n * S + s]);
+  if (logZ === NEG) return null; // no placement fits: contradiction
+  for (let s = 0; s < S; s++) if (m.accept[s]) B[n * S + s] = 0;
+  for (let i = n - 1; i >= 0; i--) {
+    const lk = lockedLine[i];
+    const wf = lk === EMPTY ? NEG : lo[i];
+    const we = lk === FILLED ? NEG : 0;
+    for (let s = 0; s < S; s++) {
+      const f = m.fN[s], e = m.eN[s];
+      let best = NEG;
+      if (f >= 0 && wf !== NEG && B[(i + 1) * S + f] !== NEG) best = logaddexp(best, wf + B[(i + 1) * S + f]);
+      if (e >= 0 && we !== NEG && B[(i + 1) * S + e] !== NEG) best = logaddexp(best, we + B[(i + 1) * S + e]);
+      B[i * S + s] = best;
+    }
+  }
+  const post = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const lk = lockedLine[i];
+    if (lk === FILLED) { post[i] = 40; continue; }
+    if (lk === EMPTY) { post[i] = -40; continue; }
+    let lf = NEG;
+    for (let s = 0; s < S; s++) {
+      const base = F[i * S + s];
+      if (base === NEG) continue;
+      const f = m.fN[s];
+      if (f >= 0 && B[(i + 1) * S + f] !== NEG) lf = logaddexp(lf, base + lo[i] + B[(i + 1) * S + f]);
+    }
+    if (lf === NEG) { post[i] = -40; continue; }
+    const lp = lf - logZ; // log P(filled), in [-inf, 0]
+    if (lp >= 0) { post[i] = 40; continue; }
+    const p = Math.exp(lp);
+    post[i] = Math.log(p / (1 - p + 1e-300) + 1e-300);
+    if (!isFinite(post[i])) post[i] = post[i] > 0 ? 40 : -40;
+  }
+  return post;
+}
+
+// Loopy BP: row and column factors exchange extrinsic log-odds messages
+// (each cell has exactly two factors, so a factor's input is the other
+// factor's message). Damped updates, fixed iteration count. Returns the
+// belief (summed log-odds) per cell, or null on contradiction.
+function runBP(W, H, rowClues, colClues, locked, iters, damp) {
+  const R = new Float64Array(W * H);
+  const C = new Float64Array(W * H);
+  const lo = new Float64Array(Math.max(W, H));
+  const lk = new Int8Array(Math.max(W, H));
+  for (let it = 0; it < iters; it++) {
+    for (let r = 0; r < H; r++) {
+      for (let c = 0; c < W; c++) { lo[c] = C[r * W + c]; lk[c] = locked[r * W + c]; }
+      const post = lineMarginals(rowClues[r], lo, lk, W);
+      if (!post) return null;
+      for (let c = 0; c < W; c++) {
+        const ext = post[c] - C[r * W + c];
+        R[r * W + c] = damp * R[r * W + c] + (1 - damp) * Math.max(-30, Math.min(30, ext));
+      }
+    }
+    for (let c = 0; c < W; c++) {
+      for (let r = 0; r < H; r++) { lo[r] = R[r * W + c]; lk[r] = locked[r * W + c]; }
+      const post = lineMarginals(colClues[c], lo, lk, H);
+      if (!post) return null;
+      for (let r = 0; r < H; r++) {
+        const ext = post[r] - R[r * W + c];
+        C[r * W + c] = damp * C[r * W + c] + (1 - damp) * Math.max(-30, Math.min(30, ext));
+      }
+    }
+  }
+  const belief = new Float64Array(W * H);
+  for (let i = 0; i < W * H; i++) belief[i] = R[i] + C[i];
+  return belief;
+}
+
+// Exact per-line distances of a complete grid (min flips per line to a
+// valid placement, summed), via the Descent tables.
+function gridTotals(W, H, rowClues, colClues, locked, grid) {
+  const d = new Descent(H, W, rowClues, colClues, locked);
+  d.grid.set(grid);
+  d.buildTables();
+  return { total: d.total, line: d.lineDist, perp: d.perpDist };
+}
+
+// ---------------------------------------------------------------------------
+// Exact completion over row placements. Placements of a line within a
+// Hamming budget of a reference pattern are enumerated cheapest-first,
+// guided by a budget-indexed DP count table that prunes dead branches
+// exactly. The search then fixes rows top to bottom; for every column it
+// tracks the exact set of automaton states the chosen prefix can be in,
+// and a branch dies as soon as some column's set holds no state that can
+// still complete (reachability precomputed against the locked cells).
+// ---------------------------------------------------------------------------
+function placementsWithin2(clue, cur, lockedLine, n, hMax, cap) {
+  const m = buildMachine(clue);
+  const S = m.S;
+  const dp = new Float64Array((n + 1) * S * (hMax + 1));
+  const idx = (i, s, b) => (i * S + s) * (hMax + 1) + b;
+  for (let s = 0; s < S; s++) {
+    const acc = m.accept[s] ? 1 : 0;
+    for (let b = 0; b <= hMax; b++) dp[idx(n, s, b)] = acc;
+  }
+  for (let i = n - 1; i >= 0; i--) {
+    const lk = lockedLine[i];
+    const cf = cur[i] === FILLED ? 0 : 1;
+    const ce = cur[i] === EMPTY ? 0 : 1;
+    for (let s = 0; s < S; s++) {
+      const f = m.fN[s], e = m.eN[s];
+      for (let b = 0; b <= hMax; b++) {
+        let tot = 0;
+        if (f >= 0 && lk !== EMPTY && b - cf >= 0) tot += dp[idx(i + 1, f, b - cf)];
+        if (e >= 0 && lk !== FILLED && b - ce >= 0) tot += dp[idx(i + 1, e, b - ce)];
+        dp[idx(i, s, b)] = Math.min(tot, 1e9);
+      }
+    }
+  }
+  const out = [];
+  const cells = new Int8Array(n);
+  function gen(i, s, costUsed, exactCost) {
+    if (out.length >= cap) return;
+    if (i === n) {
+      if (m.accept[s] && costUsed === exactCost) out.push({ cells: Int8Array.from(cells), cost: costUsed });
+      return;
+    }
+    const lk = lockedLine[i];
+    const order = cur[i] === FILLED ? [1, 0] : [0, 1];
+    for (const v of order) {
+      const cc = v === 1 ? (cur[i] === FILLED ? 0 : 1) : (cur[i] === EMPTY ? 0 : 1);
+      const ns = v === 1 ? m.fN[s] : m.eN[s];
+      if (ns < 0) continue;
+      if (v === 1 && lk === EMPTY) continue;
+      if (v === 0 && lk === FILLED) continue;
+      if (costUsed + cc > exactCost) continue;
+      if (dp[idx(i + 1, ns, exactCost - costUsed - cc)] === 0) continue;
+      cells[i] = v === 1 ? FILLED : EMPTY;
+      gen(i + 1, ns, costUsed + cc, exactCost);
+      if (out.length >= cap) return;
+    }
+  }
+  for (let ec = 0; ec <= hMax && out.length < cap; ec++) {
+    if (dp[idx(0, 0, ec)] > 0) gen(0, 0, 0, ec);
+  }
+  return { placements: out, countWithin: dp[idx(0, 0, hMax)] };
+}
+
+// Row modes for the completion search: 2 = bad line (may move far),
+// 1 = BP-uncertain (may move a little), 0 = fixed to the polished grid.
+function rowModes(W, H, totals, belief, K) {
+  const unc = [];
+  for (let r = 0; r < H; r++) {
+    let u = 0;
+    for (let c = 0; c < W; c++) u += Math.exp(-Math.abs(belief[r * W + c]));
+    unc.push([u, r]);
+  }
+  unc.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+  const mode = new Int8Array(H);
+  for (let r = 0; r < H; r++) if (totals.line[r] > 0) mode[r] = 2;
+  let added = 0;
+  for (const [, r] of unc) {
+    if (mode[r] === 2) continue;
+    if (added >= K) break;
+    mode[r] = 1;
+    added++;
+  }
+  return mode;
+}
+
+function subsetFinish(W, H, rowClues, colClues, locked, grid0, opt) {
+  const { hBad, hNear, domainCap, nodeCap, budgets, rowMode } = opt;
+  const P = makePuzzle(W, H, rowClues, colClues);
+  const colM = colClues.map(buildMachine);
+  const reach = [];
+  for (let c = 0; c < W; c++) {
+    const m = colM[c], S = m.S;
+    const rc = new Uint8Array((H + 1) * S);
+    for (let s = 0; s < S; s++) rc[H * S + s] = m.accept[s] ? 1 : 0;
+    for (let j = H - 1; j >= 0; j--) {
+      const lk = locked[j * W + c];
+      for (let s = 0; s < S; s++) {
+        let ok = 0;
+        if (lk !== EMPTY && m.fN[s] >= 0 && rc[(j + 1) * S + m.fN[s]]) ok = 1;
+        if (!ok && lk !== FILLED && m.eN[s] >= 0 && rc[(j + 1) * S + m.eN[s]]) ok = 1;
+        rc[j * S + s] = ok;
+      }
+    }
+    reach.push(rc);
+  }
+  const domains = [];
+  for (let r = 0; r < H; r++) {
+    const cur = new Int8Array(W), lk = new Int8Array(W);
+    for (let c = 0; c < W; c++) { cur[c] = grid0[r * W + c]; lk[c] = locked[r * W + c]; }
+    let placements;
+    if (rowMode && rowMode[r] === 0) {
+      placements = [{ cells: Int8Array.from(cur), cost: 0 }];
+    } else {
+      const h = rowMode && rowMode[r] === 2 ? hBad : hNear;
+      placements = placementsWithin2(rowClues[r], cur, lk, W, h, domainCap).placements;
+    }
+    if (placements.length === 0) return { grid: null, nodes: 0 };
+    domains.push(placements);
+  }
+  const subBuf = [], subCnt = [], stamps = [];
+  for (let c = 0; c < W; c++) {
+    const S = colM[c].S;
+    const buf = new Int32Array((H + 1) * S);
+    buf[0] = 0;
+    subBuf.push(buf);
+    const cnt = new Int32Array(H + 1);
+    cnt[0] = 1;
+    subCnt.push(cnt);
+    stamps.push(new Int32Array(S));
+  }
+  let stampGen = 0;
+  const chosen = new Array(H);
+  let nodes = 0;
+  function dfs(r, hamLeft) {
+    nodes++;
+    if (nodes > nodeCap) return null;
+    if (r === H) {
+      const g = new Int8Array(W * H);
+      for (let rr = 0; rr < H; rr++) for (let c = 0; c < W; c++) g[rr * W + c] = chosen[rr][c];
+      return verifyGrid(P, g) ? g : null;
+    }
+    const dom = domains[r];
+    for (let di = 0; di < dom.length; di++) {
+      const cand = dom[di];
+      if (cand.cost > hamLeft) break;
+      let ok = true;
+      for (let c = 0; c < W; c++) {
+        const m = colM[c], S = m.S;
+        const buf = subBuf[c];
+        const prevOff = r * S, nextOff = (r + 1) * S;
+        const cntPrev = subCnt[c][r];
+        const v = cand.cells[c];
+        const trans = v === FILLED ? m.fN : m.eN;
+        const stamp = stamps[c];
+        stampGen++;
+        let cnt = 0, any = false;
+        const rc = reach[c];
+        for (let t = 0; t < cntPrev; t++) {
+          const ns = trans[buf[prevOff + t]];
+          if (ns < 0 || stamp[ns] === stampGen) continue;
+          stamp[ns] = stampGen;
+          buf[nextOff + cnt++] = ns;
+          if (!any && rc[(r + 1) * S + ns]) any = true;
+        }
+        subCnt[c][r + 1] = cnt;
+        if (!any) { ok = false; break; }
+      }
+      if (!ok) continue;
+      chosen[r] = cand.cells;
+      const res = dfs(r + 1, hamLeft - cand.cost);
+      if (res) return res;
+      chosen[r] = undefined;
+      if (nodes > nodeCap) return null;
+    }
+    return null;
+  }
+  let totalNodes = 0;
+  for (const B of budgets) {
+    nodes = 0;
+    const grid = dfs(0, B);
+    totalNodes += nodes;
+    if (grid) return { grid, nodes: totalNodes };
+    if (nodes > nodeCap) break;
+  }
+  return { grid: null, nodes: totalNodes };
+}
+
 // ---------------------------------------------------------------------------
 // Per-instance strategy (see header). Returns a complete grid; it is a
 // solution whenever any phase found one (callers verify before trusting).
 // ---------------------------------------------------------------------------
-let annealSweepsLeft = 1000; // deterministic set-level annealing ledger
+let finishNodesLeft = 80000; // deterministic set-level completion ledger
 let exactWorkLeft = 400000; // deterministic set-level exact-search ledger
+
+// The BP pipeline: beliefs -> biased polish -> exact completion.
+// Returns { grid, solved } (grid is the polished grid when unsolved).
+function bpSolve(W, H, rowClues, colClues, locked, iters, plan) {
+  const P = makePuzzle(W, H, rowClues, colClues);
+  const belief = runBP(W, H, rowClues, colClues, locked, iters, 0.4);
+  if (!belief) return null;
+  const bp = new Int8Array(W * H);
+  for (let i = 0; i < W * H; i++) bp[i] = belief[i] >= 0 ? FILLED : EMPTY;
+  if (verifyGrid(P, bp)) return { grid: bp, solved: true };
+  const p = polish(W, H, rowClues, colClues, locked, bp, 6, bp, 0.5);
+  const totals = gridTotals(W, H, rowClues, colClues, locked, p.grid);
+  if (totals.total === 0 && verifyGrid(P, p.grid)) return { grid: p.grid, solved: true };
+  for (const [K, planned] of plan) {
+    const cap = Math.min(planned, finishNodesLeft);
+    if (cap <= 0) break;
+    const mode = rowModes(W, H, totals, belief, K);
+    const fin = subsetFinish(W, H, rowClues, colClues, locked, p.grid, {
+      hBad: 8, hNear: 3, domainCap: 2500, nodeCap: cap, budgets: [36, 60], rowMode: mode,
+    });
+    finishNodesLeft -= fin.nodes;
+    if (fin.grid && verifyGrid(P, fin.grid)) return { grid: fin.grid, solved: true };
+  }
+  return { grid: p.grid, solved: false };
+}
 
 function solveInstance(W, H, rowClues, colClues) {
   const area = W * H;
@@ -866,52 +1001,25 @@ function solveInstance(W, H, rowClues, colClues) {
   for (let i = 0; i < W * H; i++) locked[i] = fixed[i] === UNKNOWN ? 0 : fixed[i];
 
   if (area <= 2600) {
-    // The per-puzzle cap is deliberately far below the work a thrashing
-    // search would burn: measured solves of these tiers need <= ~90k, and
-    // the set-level ledger keeps one bad puzzle from eating the run.
+    // Exact search first (its caps are far below what a thrashing search
+    // would burn), then the BP pipeline for whatever it cannot finish.
     const wCap = Math.min(exactWorkLeft, 40000 + area * 60);
     const g = solvePuzzle(W, H, rowClues, colClues, wCap, 20000);
     exactWorkLeft -= workUsed;
     if (exactWorkLeft < 0) exactWorkLeft = 0;
     if (verifyGrid(P, g)) return g;
-    // Insurance: a short anneal for any mid-size puzzle the exact engine
-    // could not finish inside its budget.
-    const budget = Math.min(annealSweepsLeft, 120);
-    if (budget > 0) {
-      annealSweepsLeft -= budget;
-      const a = annealSolve(W, H, rowClues, colClues, locked, budget, 1);
-      if (a && a.total === 0 && verifyGrid(P, a.grid)) return a.grid;
-      if (a && a.total > 0) {
-        const p = polish(W, H, rowClues, colClues, locked, a.grid, 4);
-        if (p.total === 0 && verifyGrid(P, p.grid)) return p.grid;
-      }
-    }
-    return g;
+    const b = bpSolve(W, H, rowClues, colClues, locked, 24, [[14, 6000], [100000, 10000]]);
+    if (b && b.solved) return b.grid;
+    return b ? b.grid : g;
   }
 
-  // Large dense tiers: annealing first (the only phase that has finished
-  // such puzzles in testing), then a small exact ticket, then fall back to
-  // the best grid seen.
-  let bestGrid = null;
-  let bestTotal = Infinity;
-  const budget = Math.min(annealSweepsLeft, Math.max(130, Math.min(260, Math.round(850000 / area))));
-  if (budget > 0) {
-    annealSweepsLeft -= budget;
-    const a = annealSolve(W, H, rowClues, colClues, locked, budget, 1);
-    if (a) {
-      if (a.total === 0 && verifyGrid(P, a.grid)) return a.grid;
-      bestGrid = a.grid;
-      bestTotal = a.total;
-      // polish() first recomputes the exact total of the annealed grid,
-      // so it doubles as an exact acceptance check at any reported total.
-      const p = polish(W, H, rowClues, colClues, locked, a.grid, 4);
-      if (p.total === 0 && verifyGrid(P, p.grid)) return p.grid;
-      if (p.total < bestTotal) { bestGrid = p.grid; bestTotal = p.total; }
-    }
-  }
+  // Large dense tiers: the BP pipeline first, then a small exact ticket,
+  // then fall back to the best grid seen.
+  const b = bpSolve(W, H, rowClues, colClues, locked, 30, [[14, 9000], [28, 9000], [100000, 14000]]);
+  if (b && b.solved) return b.grid;
   const g = solvePuzzle(W, H, rowClues, colClues, 12000, 150);
   if (verifyGrid(P, g)) return g;
-  return bestGrid !== null ? bestGrid : g;
+  return b ? b.grid : g;
 }
 
 // ---------------------------------------------------------------------------
