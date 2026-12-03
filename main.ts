@@ -30,6 +30,14 @@
 //     whose domain orders are seeded shuffles. The whole phase runs a
 //     second time on the transposed puzzle, where the placement lines
 //     are the columns and a fresh BP(50) supplies the beliefs.
+//  5. A last-resort phase (round 4) when all of the above fail: window-
+//     exact ruin-and-recreate — the incumbent outside a window built
+//     from its bad lines is fixed and the exact engine re-solves just
+//     the window under the full clues — plus one longer BP(60) run
+//     whose better basin gets the same window treatment. It runs only
+//     on the failure path, so instances the earlier phases solve keep
+//     byte-identical output; its budgets are ledgered per set with a
+//     reserve for the instances still to come (see the phase-5 block).
 //
 // Every budget below is a deterministic work count (line deductions,
 // search nodes, BP iterations, completion nodes), never a wall-clock
@@ -1206,6 +1214,147 @@ function transposeGrid(g, W, H) {
 // Per-instance strategy (see header). Returns a complete grid; it is a
 // solution whenever any phase found one (callers verify before trusting).
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Phase 5 (round 4): basin diversity + window-exact ruin-and-recreate.
+//
+// Round-4 failure analysis (see the fight log) split the instances the
+// phases above cannot solve into two classes:
+//   * localized defects — the polished grid is wrong in a compact set of
+//     lines (totals 2..36, defects clustered in a few bad rows/columns),
+//     yet every completion above fails: the subset completion's radii
+//     exclude the repair, and the deep finish's Hamming balls are either
+//     arc-inconsistent around the incumbent (filtered empty — no local
+//     repair exists) or so fat that its DFS drowns (130M steps in a few
+//     hundred nodes at radii 12/8).
+//   * far basins — BP(30) converges to a grid 50..130 line-errors from
+//     any solution; no completion around it can help.
+// Phase 5 attacks both, and runs ONLY on the failure path of bpSolve, so
+// every instance the earlier phases solve keeps its byte-identical
+// output. For the localized class it uses window-exact ruin-and-
+// recreate: fix the incumbent outside a window built from its bad lines
+// (bad columns/rows +- margin, their box, and their union — the cross),
+// leave the window unknown, and let the exact engine (propagation +
+// probing + DFS) re-solve just the window under the full line clues.
+// That repairs defects whose fix is diffuse across many lines but
+// spatially compact — exactly the shape placement search cannot reach.
+// For the far class it first tries one longer BP run (60 iterations):
+// measured on the round-4 failures, BP(60) lands in genuinely better
+// basins (totals 84 -> 18, 78 -> 22, 44 -> 8), and windows then run on
+// whichever incumbent is at hand. (Seeded-noise BP restarts, transposed
+// noise BP, consensus beliefs and belief perturbation were also tried;
+// they produced no additional solves and are not shipped.)
+//
+// CPU discipline: the phases above already spend ~40 s of CPU on the
+// hardest sets against a 60 s set wall, so phase 5 is budgeted tightly
+// by the ledgers below — an 850k-work set ledger for window search (~25k
+// work/s on this class of hardware), per-instance and per-attempt caps,
+// a separate two-per-set "grind" allowance for the expensive margin-4
+// windows (only for incumbents whose defect is already small), and at
+// most two BP(60) variants per set. Outputs are written per instance
+// in order, so phase 5 also reserves 100k of window work for every
+// instance still to come: an early hard instance can never starve the
+// tail of the set (or eat the wall and truncate it). A hopeless
+// instance therefore degrades gracefully instead of costing the set.
+// ---------------------------------------------------------------------------
+let p5WinWorkLeft = 850000; // set-level window-search work ledger
+let p5GrindLeft = 2; // set-level margin-4 window allowances
+let p5VariantLeft = 2; // set-level BP(60) variant allowances
+let p5InstancesLeft = 0; // instances after the current one (set by I/O)
+
+// Argmax + biased polish + true totals for one belief field.
+function p5Candidate(W, H, rowClues, colClues, locked, belief) {
+  const bp = new Int8Array(W * H);
+  for (let i = 0; i < W * H; i++) bp[i] = belief[i] >= 0 ? FILLED : EMPTY;
+  const p = polish(W, H, rowClues, colClues, locked, bp, 6, bp, 0.5);
+  return { grid: p.grid, totals: gridTotals(W, H, rowClues, colClues, locked, p.grid) };
+}
+
+// Window-exact attempts around one incumbent, smallest windows first,
+// duplicates once. `budget` caps the window work spent in this call and
+// every attempt is capped at `attemptCap` work; the set ledger is
+// debited by what is actually spent. Returns { grid, spent }.
+function p5Windows(P, W, H, grid0, totals, margins, attemptCap, budget) {
+  const badR = [], badC = [];
+  for (let r = 0; r < H; r++) if (totals.line[r] > 0) badR.push(r);
+  for (let c = 0; c < W; c++) if (totals.perp[c] > 0) badC.push(c);
+  if (badR.length + badC.length === 0) return { grid: null, spent: 0 };
+  const wins = [];
+  const seen = new Set();
+  for (const m of margins) {
+    const defs = [
+      (r, c) => badC.some((bc) => Math.abs(c - bc) <= m),
+      (r, c) => badR.some((br) => Math.abs(r - br) <= m),
+      (r, c) => badR.some((br) => Math.abs(r - br) <= m) && badC.some((bc) => Math.abs(c - bc) <= m),
+      (r, c) => badR.some((br) => Math.abs(r - br) <= m) || badC.some((bc) => Math.abs(c - bc) <= m),
+    ];
+    for (const def of defs) {
+      const mask = new Uint8Array(W * H);
+      let cells = 0;
+      for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) if (def(r, c)) { mask[r * W + c] = 1; cells++; }
+      if (cells === 0 || cells > 4200 || cells > (W * H * 19) / 20) continue;
+      let h = cells;
+      for (let i = 0; i < W * H; i += 7) h = (h * 31 + mask[i]) | 0;
+      const key = cells + ':' + h;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      wins.push({ mask, cells });
+    }
+  }
+  wins.sort((a, b) => a.cells - b.cells);
+  let spent = 0;
+  for (const w of wins) {
+    const cap = Math.min(attemptCap, budget - spent, p5WinWorkLeft);
+    if (cap <= 0) break;
+    const g = new Int8Array(W * H);
+    for (let i = 0; i < W * H; i++) g[i] = w.mask[i] ? UNKNOWN : grid0[i];
+    workUsed = 0; workCap = cap;
+    nodesUsed = 0; nodeCap = 2000;
+    const out = search(P, g);
+    spent += workUsed;
+    p5WinWorkLeft -= workUsed;
+    if (p5WinWorkLeft < 0) p5WinWorkLeft = 0;
+    if (out && verifyGrid(P, out)) return { grid: out, spent };
+  }
+  return { grid: null, spent };
+}
+
+function phase5(P, W, H, rowClues, colClues, locked, grid, totals) {
+  if (W * H < 900 || p5WinWorkLeft <= 0) return null;
+  // Window work this instance may spend without touching the reserve
+  // held back for the instances still to come.
+  const avail = () => Math.max(0, p5WinWorkLeft - 100000 * p5InstancesLeft);
+  // Tier 1: every window shape at a modest per-attempt cap — most
+  // failures contradict within a few thousand work units, and the cheap
+  // wins (up to ~160k work) land here. Tier 2 ("grind"): the margin-4
+  // windows at a large cap, at most two per set, and only around an
+  // incumbent whose defect is already small (total <= 40) — on far
+  // incumbents those windows never solved anything and only grind.
+  const attempt = (cand, tier1Budget) => {
+    if (!cand) return null;
+    if (cand.totals.total === 0) return cand.grid;
+    const t1 = p5Windows(P, W, H, cand.grid, cand.totals, cand.totals.total <= 64 ? [0, 2, 4] : [0, 2], 160000, Math.min(tier1Budget, avail()));
+    if (t1.grid) return t1.grid;
+    if (cand.totals.total <= 40 && p5GrindLeft > 0 && avail() > 0) {
+      p5GrindLeft--;
+      const t2 = p5Windows(P, W, H, cand.grid, cand.totals, [4], 380000, Math.min(380000, avail()));
+      if (t2.grid) return t2.grid;
+    }
+    return null;
+  };
+  let out = attempt({ grid, totals }, 260000);
+  if (out) return out;
+  // One longer-BP variant for basin-class failures, at most twice a set.
+  if (p5VariantLeft > 0 && totals.total >= 16 && totals.total <= 90) {
+    p5VariantLeft--;
+    const belief60 = runBP(W, H, rowClues, colClues, locked, 60, 0.4);
+    if (belief60) {
+      out = attempt(p5Candidate(W, H, rowClues, colClues, locked, belief60), 200000);
+      if (out) return out;
+    }
+  }
+  return null;
+}
+
 let finishNodesLeft = 80000; // deterministic set-level completion ledger
 let exactWorkLeft = 400000; // deterministic set-level exact-search ledger
 
@@ -1254,6 +1403,10 @@ function bpSolve(W, H, rowClues, colClues, locked, iters, plan) {
       if (deepT && verifyGrid(PT, deepT)) return { grid: transposeGrid(deepT, H, W), solved: true };
     }
   }
+  // Phase 5 (round 4): only reached when every phase above failed, so
+  // solved instances keep byte-identical outputs. See the phase-5 block.
+  const p5 = phase5(P, W, H, rowClues, colClues, locked, p.grid, totals);
+  if (p5 && verifyGrid(P, p5)) return { grid: p5, solved: true };
   return { grid: p.grid, solved: false };
 }
 
@@ -1300,7 +1453,10 @@ function solveInstance(W, H, rowClues, colClues) {
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-for (const id of readdirSync(I).sort()) {
+const p5Ids = readdirSync(I).sort();
+p5InstancesLeft = p5Ids.length;
+for (const id of p5Ids) {
+  p5InstancesLeft--;
   const text = readFileSync(join(I, id, 'puzzle.txt'), 'utf8');
   const lines = text.split('\n');
   const [W, H] = lines[0].split(' ').map(Number);
