@@ -21,6 +21,15 @@
 //     exactly, so a branch dies the moment some column can no longer be
 //     completed. A grid is only ever accepted after an independent check
 //     of every row and column clue.
+//  4. A deep finish when the completion stalls: placement domains are
+//     widened (bad lines Hamming 8, all other lines Hamming 5, every
+//     line free) and pruned by an arc-consistency filter (a placement
+//     survives only where every column's forward/backward automaton
+//     state sets, computed from the values the other lines' domains
+//     still allow, support its cells), then searched by a restart DFS
+//     whose domain orders are seeded shuffles. The whole phase runs a
+//     second time on the transposed puzzle, where the placement lines
+//     are the columns and a fresh BP(50) supplies the beliefs.
 //
 // Every budget below is a deterministic work count (line deductions,
 // search nodes, BP iterations, completion nodes), never a wall-clock
@@ -954,6 +963,246 @@ function subsetFinish(W, H, rowClues, colClues, locked, grid0, opt) {
 }
 
 // ---------------------------------------------------------------------------
+// Deep finish: arc-consistency filtering + restart DFS over placement
+// domains. Where the plain completion above stalls, this phase first
+// filters every row's placement domain by column support: a placement
+// survives only if, in every column, some forward automaton state can
+// take its cell value into some backward-completable state, where the
+// forward/backward sets are computed from the values the OTHER rows'
+// current domains still allow. Filtering iterates to a fixed point (it
+// is sound: a solution's placements are always supported, by the
+// solution itself). The DFS then runs over the filtered domains, first
+// in cost order, then under seeded shuffles of each domain (fixed
+// mulberry32 seeds, so the run stays deterministic); on hard instances
+// the plain order wanders for millions of nodes where a shuffle walks
+// almost straight to a solution. The search is budgeted in state-
+// transition steps (the inner loop's trip count), not just nodes: with
+// permissive domains the per-node cost varies by orders of magnitude,
+// and only the step count tracks real work. All caps are deterministic
+// work counts drawn from set-level and per-instance ledgers, never
+// wall-clock readings.
+// ---------------------------------------------------------------------------
+let deepStepsLeft = 500000000; // set-level deep-finish step ledger
+let deepInstanceLeft = 0; // per-instance share, armed by bpSolve
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function filterPlacements(W, H, colClues, domainsIn) {
+  const colM = colClues.map(buildMachine);
+  let domains = domainsIn.map(d => d.slice());
+  for (let sweep = 0; sweep < 30; sweep++) {
+    const allowF = new Uint8Array(W * H), allowE = new Uint8Array(W * H);
+    for (let r = 0; r < H; r++) {
+      for (const p of domains[r]) {
+        for (let c = 0; c < W; c++) {
+          if (p.cells[c] === FILLED) allowF[r * W + c] = 1; else allowE[r * W + c] = 1;
+        }
+      }
+    }
+    const sup = new Uint8Array(W * H * 2);
+    for (let c = 0; c < W; c++) {
+      const m = colM[c], Sc = m.S;
+      const F = new Uint8Array((H + 1) * Sc);
+      const B = new Uint8Array((H + 1) * Sc);
+      F[0] = 1;
+      for (let r = 0; r < H; r++) {
+        const aF = allowF[r * W + c] === 1, aE = allowE[r * W + c] === 1;
+        for (let s = 0; s < Sc; s++) {
+          if (!F[r * Sc + s]) continue;
+          if (aF && m.fN[s] >= 0) F[(r + 1) * Sc + m.fN[s]] = 1;
+          if (aE && m.eN[s] >= 0) F[(r + 1) * Sc + m.eN[s]] = 1;
+        }
+      }
+      for (let s = 0; s < Sc; s++) if (m.accept[s]) B[H * Sc + s] = 1;
+      for (let r = H - 1; r >= 0; r--) {
+        const aF = allowF[r * W + c] === 1, aE = allowE[r * W + c] === 1;
+        for (let s = 0; s < Sc; s++) {
+          let ok = 0;
+          if (aF && m.fN[s] >= 0 && B[(r + 1) * Sc + m.fN[s]]) ok = 1;
+          if (!ok && aE && m.eN[s] >= 0 && B[(r + 1) * Sc + m.eN[s]]) ok = 1;
+          B[r * Sc + s] = ok;
+        }
+      }
+      for (let r = 0; r < H; r++) {
+        let supF = 0, supE = 0;
+        for (let s = 0; s < Sc; s++) {
+          if (!F[r * Sc + s]) continue;
+          if (!supF && m.fN[s] >= 0 && B[(r + 1) * Sc + m.fN[s]]) supF = 1;
+          if (!supE && m.eN[s] >= 0 && B[(r + 1) * Sc + m.eN[s]]) supE = 1;
+          if (supF && supE) break;
+        }
+        sup[(r * W + c) * 2 + 1] = supF;
+        sup[(r * W + c) * 2 + 0] = supE;
+      }
+    }
+    let removed = 0;
+    for (let r = 0; r < H; r++) {
+      const before = domains[r].length;
+      domains[r] = domains[r].filter(p => {
+        for (let c = 0; c < W; c++) {
+          if (!sup[(r * W + c) * 2 + (p.cells[c] === FILLED ? 1 : 0)]) return false;
+        }
+        return true;
+      });
+      removed += before - domains[r].length;
+      if (domains[r].length === 0) return null;
+    }
+    if (removed === 0) break;
+  }
+  return domains;
+}
+
+// DFS over prebuilt placement domains with exact column state sets (the
+// subsetFinish pruning, without the Hamming budget: the filtered domains
+// are the search space, and shuffled orders must not be cut by a cost
+// break). Work is counted in steps: one step per state transition the
+// inner loop examines. Returns { grid, nodes, steps }; grid is verified
+// by the caller.
+function dfsDomains(W, H, rowClues, colClues, locked, domains, nodeCap, stepCap) {
+  const P = makePuzzle(W, H, rowClues, colClues);
+  const colM = colClues.map(buildMachine);
+  const reach = [];
+  for (let c = 0; c < W; c++) {
+    const m = colM[c], Sc = m.S;
+    const rc = new Uint8Array((H + 1) * Sc);
+    for (let s = 0; s < Sc; s++) rc[H * Sc + s] = m.accept[s] ? 1 : 0;
+    for (let j = H - 1; j >= 0; j--) {
+      const lk = locked[j * W + c];
+      for (let s = 0; s < Sc; s++) {
+        let ok = 0;
+        if (lk !== EMPTY && m.fN[s] >= 0 && rc[(j + 1) * Sc + m.fN[s]]) ok = 1;
+        if (!ok && lk !== FILLED && m.eN[s] >= 0 && rc[(j + 1) * Sc + m.eN[s]]) ok = 1;
+        rc[j * Sc + s] = ok;
+      }
+    }
+    reach.push(rc);
+  }
+  const subBuf = [], subCnt = [], stamps = [];
+  for (let c = 0; c < W; c++) {
+    const Sc = colM[c].S;
+    const buf = new Int32Array((H + 1) * Sc);
+    buf[0] = 0;
+    subBuf.push(buf);
+    const cnt = new Int32Array(H + 1);
+    cnt[0] = 1;
+    subCnt.push(cnt);
+    stamps.push(new Int32Array(Sc));
+  }
+  let stampGen = 0;
+  const chosen = new Array(H);
+  let nodes = 0;
+  let steps = 0;
+  let aborted = false;
+  function dfs(r) {
+    nodes++;
+    if (nodes > nodeCap) return null;
+    if (r === H) {
+      const g = new Int8Array(W * H);
+      for (let rr = 0; rr < H; rr++) for (let c = 0; c < W; c++) g[rr * W + c] = chosen[rr][c];
+      return verifyGrid(P, g) ? g : null;
+    }
+    const dom = domains[r];
+    for (let di = 0; di < dom.length; di++) {
+      const cand = dom[di];
+      let ok = true;
+      for (let c = 0; c < W; c++) {
+        const m = colM[c], Sc = m.S;
+        const buf = subBuf[c];
+        const prevOff = r * Sc, nextOff = (r + 1) * Sc;
+        const cntPrev = subCnt[c][r];
+        steps += cntPrev;
+        if (steps > stepCap) { aborted = true; return null; }
+        const v = cand.cells[c];
+        const trans = v === FILLED ? m.fN : m.eN;
+        const stamp = stamps[c];
+        stampGen++;
+        let cnt = 0, any = false;
+        const rc = reach[c];
+        for (let t = 0; t < cntPrev; t++) {
+          const ns = trans[buf[prevOff + t]];
+          if (ns < 0 || stamp[ns] === stampGen) continue;
+          stamp[ns] = stampGen;
+          buf[nextOff + cnt++] = ns;
+          if (!any && rc[(r + 1) * Sc + ns]) any = true;
+        }
+        subCnt[c][r + 1] = cnt;
+        if (!any) { ok = false; break; }
+      }
+      if (!ok) continue;
+      chosen[r] = cand.cells;
+      const res = dfs(r + 1);
+      if (res) return res;
+      chosen[r] = undefined;
+      if (aborted || nodes > nodeCap) return null;
+    }
+    return null;
+  }
+  const grid = dfs(0);
+  return { grid, nodes, steps };
+}
+
+// One orientation of the deep finish around a polished grid: domains are
+// the bad lines' placements within Hamming 8 and every other line's
+// within Hamming 5 (all lines free), filtered, then searched in cost
+// order and under seeded shuffles. Node caps come from the set ledger.
+function deepFinishOrientation(W, H, rowClues, colClues, locked, belief, grid0, totals) {
+  const mode = rowModes(W, H, totals, belief, 100000);
+  const domains = [];
+  let totalDom = 0;
+  for (let r = 0; r < H; r++) {
+    const cur = new Int8Array(W), lk = new Int8Array(W);
+    for (let c = 0; c < W; c++) { cur[c] = grid0[r * W + c]; lk[c] = locked[r * W + c]; }
+    if (mode[r] === 0) {
+      domains.push([{ cells: Int8Array.from(cur), cost: 0 }]);
+      totalDom += 1;
+    } else {
+      const pl = placementsWithin2(rowClues[r], cur, lk, W, mode[r] === 2 ? 8 : 5, 100000).placements;
+      if (pl.length === 0) return null;
+      domains.push(pl);
+      totalDom += pl.length;
+    }
+  }
+  if (totalDom > 2000000) return null; // keep the filter's cost bounded
+  const filtered = filterPlacements(W, H, colClues, domains);
+  if (!filtered) return null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const budget = Math.min(deepStepsLeft, deepInstanceLeft);
+    if (budget < 1000000) return null;
+    let doms = filtered;
+    if (attempt > 0) {
+      const rnd = mulberry32((attempt * 2654435761) % 2147483647);
+      doms = filtered.map(d => {
+        const arr = d.slice();
+        for (let k = arr.length - 1; k > 0; k--) {
+          const t = Math.floor(rnd() * (k + 1));
+          const tmp = arr[k]; arr[k] = arr[t]; arr[t] = tmp;
+        }
+        return arr;
+      });
+    }
+    const res = dfsDomains(W, H, rowClues, colClues, locked, doms, 500000, Math.min(130000000, budget));
+    deepStepsLeft -= res.steps;
+    deepInstanceLeft -= res.steps;
+    if (res.grid) return res.grid;
+  }
+  return null;
+}
+
+function transposeGrid(g, W, H) {
+  const t = new Int8Array(W * H);
+  for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) t[c * H + r] = g[r * W + c];
+  return t;
+}
+
+// ---------------------------------------------------------------------------
 // Per-instance strategy (see header). Returns a complete grid; it is a
 // solution whenever any phase found one (callers verify before trusting).
 // ---------------------------------------------------------------------------
@@ -981,6 +1230,29 @@ function bpSolve(W, H, rowClues, colClues, locked, iters, plan) {
     });
     finishNodesLeft -= fin.nodes;
     if (fin.grid && verifyGrid(P, fin.grid)) return { grid: fin.grid, solved: true };
+  }
+  // Deep finish (see the section above): filtered wider domains, restart
+  // DFS, in this orientation and — with its own BP(50) beliefs — in the
+  // transposed one, where the placement lines are the columns. The
+  // per-instance step share is armed here so one hopeless instance cannot
+  // starve the rest of the set.
+  deepInstanceLeft = 260000000;
+  const deep = deepFinishOrientation(W, H, rowClues, colClues, locked, belief, p.grid, totals);
+  if (deep && verifyGrid(P, deep)) return { grid: deep, solved: true };
+  if (deepStepsLeft >= 60000000 && deepInstanceLeft >= 60000000) {
+    const PT = makePuzzle(H, W, colClues, rowClues);
+    const lockedT = transposeGrid(locked, W, H);
+    const beliefT = runBP(H, W, colClues, rowClues, lockedT, 50, 0.4);
+    if (beliefT) {
+      const bpT = new Int8Array(W * H);
+      for (let i = 0; i < W * H; i++) bpT[i] = beliefT[i] >= 0 ? FILLED : EMPTY;
+      if (verifyGrid(PT, bpT)) return { grid: transposeGrid(bpT, H, W), solved: true };
+      const pT = polish(H, W, colClues, rowClues, lockedT, bpT, 6, bpT, 0.5);
+      const totalsT = gridTotals(H, W, colClues, rowClues, lockedT, pT.grid);
+      if (totalsT.total === 0 && verifyGrid(PT, pT.grid)) return { grid: transposeGrid(pT.grid, H, W), solved: true };
+      const deepT = deepFinishOrientation(H, W, colClues, rowClues, lockedT, beliefT, pT.grid, totalsT);
+      if (deepT && verifyGrid(PT, deepT)) return { grid: transposeGrid(deepT, H, W), solved: true };
+    }
   }
   return { grid: p.grid, solved: false };
 }
