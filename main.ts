@@ -1244,6 +1244,24 @@ function transposeGrid(g, W, H) {
 // noise BP, consensus beliefs and belief perturbation were also tried;
 // they produced no additional solves and are not shipped.)
 //
+// Round 5 adds three more failure-path stages, all measured offline on
+// the round-4 failures before shipping:
+//   * BP(120) variants (damping 0.2 first, 0.4 as a rescue when 0.2
+//     regresses): 120 iterations land in closer basins than BP(60) on
+//     the far class (totals 116 -> 14, 40 -> 0, 24 -> 10, 8 -> 4), and
+//     the polish of a BP(120) field can itself be the solution.
+//   * a subsetFinish attempt on near-band candidates (total <= 24):
+//     one BP(120) incumbent at total 4 is closed by the placement-
+//     subset DFS in ~16k nodes although every window contradicts at
+//     its root around it.
+//   * a "hero" window tier: one attempt per set at a 560k-work cap on
+//     the best candidate, gated to the last two instances and totals
+//     <= 24. Both measured hero solves cost ~500k work (cols+-2 at
+//     507k, cross+-4 at 498k) — beyond the tier-1 and grind caps, which
+//     is why those tiers never landed them. When the hero is poised
+//     for a candidate the grind tier is skipped: its 380k cap only
+//     re-runs the hero's shapes at insufficient depth.
+//
 // CPU discipline: the phases above already spend ~40 s of CPU on the
 // hardest sets against a 60 s set wall, so phase 5 is budgeted tightly
 // by the ledgers below — an 850k-work set ledger for window search (~25k
@@ -1259,6 +1277,9 @@ function transposeGrid(g, W, H) {
 let p5WinWorkLeft = 850000; // set-level window-search work ledger
 let p5GrindLeft = 2; // set-level margin-4 window allowances
 let p5VariantLeft = 2; // set-level BP(60) variant allowances
+let p5DeepLeft = 3; // set-level BP(120) variant runs (round 5)
+let p5SubsetLeft = 120000; // set-level subsetFinish nodes for phase 5 (round 5)
+let p5HeroLeft = 1; // set-level hero window allowance (round 5)
 let p5InstancesLeft = 0; // instances after the current one (set by I/O)
 
 // Argmax + biased polish + true totals for one belief field.
@@ -1266,7 +1287,23 @@ function p5Candidate(W, H, rowClues, colClues, locked, belief) {
   const bp = new Int8Array(W * H);
   for (let i = 0; i < W * H; i++) bp[i] = belief[i] >= 0 ? FILLED : EMPTY;
   const p = polish(W, H, rowClues, colClues, locked, bp, 6, bp, 0.5);
-  return { grid: p.grid, totals: gridTotals(W, H, rowClues, colClues, locked, p.grid) };
+  return { grid: p.grid, totals: gridTotals(W, H, rowClues, colClues, locked, p.grid), belief };
+}
+
+// Subset-completion attempt around one phase-5 candidate (round 5):
+// the same placement-subset DFS bpSolve runs on its own incumbent,
+// here gated to near-band candidates (total <= 24) and debited against
+// a small set ledger. Returns a verified grid or null.
+function p5Subset(P, W, H, rowClues, colClues, locked, cand) {
+  if (!cand || !cand.belief || cand.totals.total === 0 || cand.totals.total > 24) return null;
+  if (p5SubsetLeft < 25000) return null;
+  const mode = rowModes(W, H, cand.totals, cand.belief, H);
+  const fin = subsetFinish(W, H, rowClues, colClues, locked, cand.grid, {
+    hBad: 8, hNear: 3, domainCap: 2500, nodeCap: Math.min(25000, p5SubsetLeft), budgets: [36, 60], rowMode: mode,
+  });
+  p5SubsetLeft -= fin.nodes;
+  if (p5SubsetLeft < 0) p5SubsetLeft = 0;
+  return fin.grid && verifyGrid(P, fin.grid) ? fin.grid : null;
 }
 
 // Window-exact attempts around one incumbent, smallest windows first,
@@ -1318,39 +1355,92 @@ function p5Windows(P, W, H, grid0, totals, margins, attemptCap, budget) {
   return { grid: null, spent };
 }
 
-function phase5(P, W, H, rowClues, colClues, locked, grid, totals) {
-  if (W * H < 900 || p5WinWorkLeft <= 0) return null;
+function phase5(P, W, H, rowClues, colClues, locked, grid, totals, belief) {
+  if (W * H < 900) return null;
   // Window work this instance may spend without touching the reserve
   // held back for the instances still to come.
   const avail = () => Math.max(0, p5WinWorkLeft - 100000 * p5InstancesLeft);
+  // The hero window tier is poised for a candidate when the set still
+  // has its one hero allowance, at most one instance follows this one,
+  // and the candidate is in the near band the hero was measured on.
+  const heroPoised = (cand) => p5HeroLeft > 0 && p5InstancesLeft <= 1 && cand.totals.total <= 24;
   // Tier 1: every window shape at a modest per-attempt cap — most
   // failures contradict within a few thousand work units, and the cheap
-  // wins (up to ~160k work) land here. Tier 2 ("grind"): the margin-4
+  // wins (up to ~160k work) land here. Then (round 5) a subset-completion
+  // attempt on near-band candidates. Tier 2 ("grind"): the margin-4
   // windows at a large cap, at most two per set, and only around an
   // incumbent whose defect is already small (total <= 40) — on far
-  // incumbents those windows never solved anything and only grind.
+  // incumbents those windows never solved anything and only grind; it
+  // is skipped when the hero is poised, since the hero re-runs those
+  // shapes at a deeper cap on the best candidate.
   const attempt = (cand, tier1Budget) => {
     if (!cand) return null;
     if (cand.totals.total === 0) return cand.grid;
     const t1 = p5Windows(P, W, H, cand.grid, cand.totals, cand.totals.total <= 64 ? [0, 2, 4] : [0, 2], 160000, Math.min(tier1Budget, avail()));
     if (t1.grid) return t1.grid;
-    if (cand.totals.total <= 40 && p5GrindLeft > 0 && avail() > 0) {
+    const sub = p5Subset(P, W, H, rowClues, colClues, locked, cand);
+    if (sub) return sub;
+    if (cand.totals.total <= 40 && p5GrindLeft > 0 && avail() > 0 && !heroPoised(cand)) {
       p5GrindLeft--;
       const t2 = p5Windows(P, W, H, cand.grid, cand.totals, [4], 380000, Math.min(380000, avail()));
       if (t2.grid) return t2.grid;
     }
     return null;
   };
-  let out = attempt({ grid, totals }, 260000);
+  let best = { grid, totals, belief };
+  let out = attempt(best, 260000);
   if (out) return out;
   // One longer-BP variant for basin-class failures, at most twice a set.
   if (p5VariantLeft > 0 && totals.total >= 16 && totals.total <= 90) {
     p5VariantLeft--;
     const belief60 = runBP(W, H, rowClues, colClues, locked, 60, 0.4);
     if (belief60) {
-      out = attempt(p5Candidate(W, H, rowClues, colClues, locked, belief60), 200000);
+      const cand60 = p5Candidate(W, H, rowClues, colClues, locked, belief60);
+      out = attempt(cand60, 200000);
       if (out) return out;
+      if (cand60.totals.total < best.totals.total) best = cand60;
     }
+  }
+  // BP(120) stage (round 5), big tier only: damping 0.2 first; damping
+  // 0.4 only as a rescue when 0.2 lands worse than the best incumbent
+  // already at hand. At most p5DeepLeft runs per set across instances.
+  if (W * H > 2600) {
+    const bestBefore = best.totals.total;
+    for (const damp of [0.2, 0.4]) {
+      if (p5DeepLeft <= 0) break;
+      p5DeepLeft--;
+      const belief120 = runBP(W, H, rowClues, colClues, locked, 120, damp);
+      if (!belief120) continue;
+      const cand = p5Candidate(W, H, rowClues, colClues, locked, belief120);
+      if (cand.totals.total === 0) return cand.grid;
+      const winBefore = p5WinWorkLeft;
+      const grindBefore = p5GrindLeft;
+      out = attempt(cand, 200000);
+      if (out) return out;
+      // A failed BP(120) attempt must not starve later instances: the
+      // shared window ledger and grind allowance are restored to what
+      // the round-4 stages left, so this stage's exploration is free
+      // to the rest of the set (its subset spend keeps its own ledger
+      // and the BP run itself is bounded by p5DeepLeft). Otherwise an
+      // early failure could eat the window budget a later instance's
+      // tier-1 solve depends on — the starvation the reserve rule in
+      // the header exists to prevent.
+      p5WinWorkLeft = winBefore;
+      p5GrindLeft = grindBefore;
+      if (cand.totals.total < best.totals.total) best = cand;
+      if (damp === 0.2 && cand.totals.total <= bestBefore) break;
+    }
+  }
+  // Hero tier (round 5): one deep window attempt per set on the best
+  // candidate, funded by a one-time ledger top-up so it never competes
+  // with the tier-1/grind accounting; gated to the last two instances
+  // so a failed hero can endanger at most the final instance's own
+  // (already failing) phases.
+  if (p5HeroLeft > 0 && p5InstancesLeft <= 1 && best.totals.total > 0 && best.totals.total <= 24) {
+    p5HeroLeft--;
+    p5WinWorkLeft += 560000;
+    const hz = p5Windows(P, W, H, best.grid, best.totals, [0, 2, 4], 560000, 560000);
+    if (hz.grid) return hz.grid;
   }
   return null;
 }
@@ -1405,7 +1495,7 @@ function bpSolve(W, H, rowClues, colClues, locked, iters, plan) {
   }
   // Phase 5 (round 4): only reached when every phase above failed, so
   // solved instances keep byte-identical outputs. See the phase-5 block.
-  const p5 = phase5(P, W, H, rowClues, colClues, locked, p.grid, totals);
+  const p5 = phase5(P, W, H, rowClues, colClues, locked, p.grid, totals, belief);
   if (p5 && verifyGrid(P, p5)) return { grid: p5, solved: true };
   return { grid: p.grid, solved: false };
 }
